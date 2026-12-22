@@ -1,0 +1,25 @@
+# FondOSC - Author: Óscar Cabrales
+# Generated programs and build output
+build_*/
+*.o
+*.elf
+*.tns
+*.tns.zehn
+__pycache__/
+*.pyc
+
+# Never commit these (copyrighted / not ours to redistribute)
+*.tcc
+*.tco
+*.tcc2
+boot1.img
+boot2.img
+ndless/
+Ndless/
+
+# Your own wallpapers (they may be copyrighted)
+images/
+*.jpg
+*.jpeg
+*.png
+!docs/*.png

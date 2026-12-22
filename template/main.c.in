@@ -1,0 +1,576 @@
+/*
+ * FondOSC - custom main-menu backgrounds for the TI-Nspire CX CAS (Ndless).
+ * Author: Óscar Cabrales
+ *
+ * This file is a TEMPLATE: fondosc.py (English) and fondosc_es.py (Spanish) fill in the @@...@@
+ * placeholders and write the result as main.c next to background.h.
+ * SPDX-License-Identifier: MIT
+ */
+#include <os.h>
+#include <hook.h>
+#include "background.h"
+
+static const char fondosc_autor[] __attribute__((used)) = "FondOSC - Óscar Cabrales";
+
+/* ===== Parameters filled in by fondosc.py / fondosc_es.py ===== */
+#define ACCENT_R @@R@@        /* color of the selection BAR (replaces the OS gradient blue) */
+#define ACCENT_G @@G@@
+#define ACCENT_B @@B@@
+#define TITLE_R @@TTR@@      /* color of the "Scratchpad" / "Documents" titles (and of the rest of the OS blue) */
+#define TITLE_G @@TTG@@
+#define TITLE_B @@TTB@@
+#define PANEL_BRIGHTNESS @@PANEL@@   /* max % of the background visible through the black panels (0 = black) */
+#define PANEL_LUM_MAX @@LUMMAX@@ /* max brightness (0-255) of a panel point: keeps the text readable */
+#define BAR_ALPHA @@BARRA@@     /* % of bar color in the selection bar (the rest is background) */
+#define BAR_TRANSLUCENT @@BT@@ /* 1 = translucent bar, 0 = normal bar */
+#define USE_MSGBOX @@MSGBOX@@    /* 1 = the SDK has show_msgbox: dialogs are shown on the calculator */
+#define PIXEL_MODE @@MP@@      /* 1 = full (icons, letters, transparency); 0 = basic (background and color only) */
+#define TEXT_R @@TR@@           /* color of the menu option letters (255,255,255 = unchanged) */
+#define TEXT_G @@TG@@
+#define TEXT_B @@TB@@
+#define TEXT_RECOLOR @@TC@@      /* 1 = the menu option letters are recolored */
+#define ACC_OK @@ACCOK@@         /* 1 = the bar color allows measuring how much a letter covers (not possible if it is almost white) */
+#define ACC_CH @@ACCH@@          /* lowest channel (0=R, 1=G, 2=B) of the accent: the most reliable one to measure letter coverage */
+#define ACC_VAL @@ACCV@@         /* value of that channel */
+#define ACC_INV @@ACCI@@         /* 65536 / (255 - ACC_VAL) */
+
+/* IMPORTANT: the heavy work lives in separate functions that the compiler must NOT inline into the hooks.
+ * The SDK macro HOOK_RESTORE_SP uses the ARM "adr" instruction, which only reaches a short distance: if a
+ * hook body grows too much the assembler fails with "invalid constant ... after fixup". */
+#define NOINLINE __attribute__((noinline))
+
+/* 0..256 scales: the calculator CPU has no hardware division, so shifts are used */
+#define PANEL_K (PANEL_BRIGHTNESS * 256 / 100)
+#define BAR_K (BAR_ALPHA * 256 / 100)
+#define BAR_KK (BAR_TRANSLUCENT ? BAR_K : 256)   /* gray/white/black bar: stays opaque, as the OS draws it */
+
+/* Supported OS (CX CAS), by Ndless OS index:  21 = 4.0.3.93   23 = 4.2.0.532   27 = 4.4.0.532   29 = 4.5.0.1180   33 = 4.5.3.14   38 = 4.5.4.48
+ * On any other OS (address 0 in the table) the program exits without doing anything.
+ * Addresses come from the Ndless .idc files and were verified by reading the instructions in Firebird. */
+#define N_OS 64
+static const unsigned dir_hook[N_OS]        = { [21] = 0x1002F494, [23] = 0x1002F8D4, [27] = 0x10031034, [29] = 0x100310A4, [33] = 0x10031198, [38] = 0x10031660 }; /* gui_gc_drawIcon + 4 */
+static const unsigned dir_setColor[N_OS]    = { [21] = 0x1002FC88, [23] = 0x100300C8, [27] = 0x10031828, [29] = 0x100317A0, [33] = 0x10031894, [38] = 0x10031D5C }; /* gui_gc_setColor           */
+static const unsigned dir_setColorRGB[N_OS] = { [21] = 0x1002FBF0, [23] = 0x10030030, [27] = 0x10031790, [29] = 0x10031708, [33] = 0x100317FC, [38] = 0x10031CC4 }; /* gui_gc_setColorRGB        */
+static const unsigned dir_gradient[N_OS]    = { [21] = 0x1002F560, [23] = 0x1002F9A0, [27] = 0x10031100, [29] = 0x10031140, [33] = 0x10031234, [38] = 0x100316FC }; /* gui_gc_fillGradient       */
+
+/* Icon numbers used by the OS (the "icon" parameter of gui_gc_drawIcon), per version.
+ * 21 = 4.0.3.93, 23 = 4.2.0.532, 29 = 4.5.0.1180 y 38 = 4.5.4.48 (measured with the icon logger in Firebird)   27 = 4.4.0.532 */
+static const unsigned tab_background[N_OS]  = { [21] = 369, [23] = 369, [27] = 0x172, [29] = 0x172, [33] = 0x172, [38] = 396 };  /* main-menu background                */
+static const unsigned tab_title[N_OS] = { [21] = 391, [23] = 391, [27] = 394, [29] = 394, [33] = 394, [38] = 421 };    /* icon next to "Scratchpad"            */
+static const unsigned tab_app0[N_OS]   = { [21] = 370, [23] = 370, [27] = 371, [29] = 371, [33] = 371, [38] = 398 };    /* first application icon (bottom row)  */
+static const unsigned tab_app1[N_OS]   = { [21] = 389, [23] = 389, [27] = 390, [29] = 390, [33] = 390, [38] = 417 };    /* last application icon (bottom row)   */
+static unsigned ic_background, ic_title, ic_app0, ic_app1;                  /* filled in main(), before hooking */
+
+/* ---------- Zones to recolor (320x240 screen coordinates) ---------- */
+#define MODE_WHITE 1   /* blue -> white (Scratchpad / Documents icons) */
+#define MODE_BLACK  2   /* blue -> black  (A,B,1..5 letters in the badge)   */
+
+typedef struct { int x0, y0, x1, y1, modo; } Zone;
+
+#define N_ZONES 4
+static const Zone zones[N_ZONES] = {
+    {  12, 28,  28,  46, MODE_WHITE },  /* icon next to "Scratchpad" */
+    { 175, 28, 192,  46, MODE_WHITE },  /* icon next to "Documents"  */
+    {  10, 48,  30,  94, MODE_BLACK  },  /* badges A and B (up to the panel edge: below it there is background image) */
+    { 172, 48, 194, 145, MODE_BLACK  },  /* badges 1 to 5               */
+};
+
+/* ---------- Colors ---------- */
+
+static int diff(int a, int b) { return a > b ? a - b : b - a; }
+
+/* "Bluish": the menu blue is (49,158,198). Grays and white do not qualify. */
+static int is_blue(int r, int g, int b) {
+    return (b > r + 40) && (b >= g);
+}
+
+static int clamp255(int v) { return v > 255 ? 255 : v; }
+
+/* Converts an OS blue to the color (cr,cg,cb), keeping its shade (light/dark).
+ * 331/65536 = 1/198 */
+static void blue_to(int *r, int *g, int *b, int cr, int cg, int cb) {
+    int f = *b;                       /* the OS blue channel sets the shade: 198 = the normal one */
+    *r = clamp255((cr * f * 331) >> 16);
+    *g = clamp255((cg * f * 331) >> 16);
+    *b = clamp255((cb * f * 331) >> 16);
+}
+
+/* 0xRRGGBB bluish -> color (cr,cg,cb). Keeps the high byte in case it carries alpha. */
+static unsigned to_color(unsigned c, int cr, int cg, int cb) {
+    int r = (c >> 16) & 0xFF;
+    int g = (c >> 8) & 0xFF;
+    int b = c & 0xFF;
+    if (is_blue(r, g, b)) {
+        blue_to(&r, &g, &b, cr, cg, cb);
+        return (c & 0xFF000000u) | ((unsigned)r << 16) | ((unsigned)g << 8) | (unsigned)b;
+    }
+    return c;
+}
+
+/* ---------- RGB565 pixels (320 px wide buffer), no divisions ---------- */
+#define R8(v) (((v) >> 8) & 0xF8)
+#define G8(v) (((v) >> 3) & 0xFC)
+#define B8(v) (((v) << 3) & 0xF8)
+
+static unsigned short pack565(int r, int g, int b) {
+    return (unsigned short)((r << 11) | (g << 5) | b);
+}
+
+/* Color-preserving dimming: a background point is darkened only as much as needed so that its
+ * brightness does not exceed PANEL_LUM_MAX. This way dark or saturated areas (blue, green...) keep
+ * their brightness (up to PANEL_BRIGHTNESS %) and only very light areas (white, yellow...) get dimmed. */
+static unsigned short inv_lum[256];   /* inv_lum[l] = PANEL_LUM_MAX*256/l, capped at 256 (filled in main) */
+
+static void dim8(unsigned short w, int *r, int *g, int *b) {
+    int wr = R8(w), wg = G8(w), wb = B8(w);
+    int lum = (77 * wr + 150 * wg + 29 * wb) >> 8;   /* 0..255 */
+    int k = PANEL_K;
+    if (inv_lum[lum] < k) k = inv_lum[lum];
+    *r = (wr * k) >> 8;
+    *g = (wg * k) >> 8;
+    *b = (wb * k) >> 8;
+}
+
+static unsigned short dim(unsigned short w) {
+    int r, g, b;
+    dim8(w, &r, &g, &b);
+    return pack565(r >> 3, g >> 2, b >> 3);
+}
+
+#ifndef RAM_MIN
+#define RAM_MIN 0x10000000u    /* the calculator RAM (64 MB) */
+#define RAM_MAX 0x13FD0000u
+#endif
+
+static int ptr_ram_valid(unsigned p) {
+    return (p & 1) == 0 && p >= RAM_MIN && p <= RAM_MAX;
+}
+
+/* Counts pixels of the EXACT icon blue (about 49,158,198). Random data almost never matches. */
+static int NOINLINE count_exact(unsigned short *fb, const Zone *z) {
+    int n = 0;
+    for (int y = z->y0; y < z->y1; y++) {
+        for (int x = z->x0; x < z->x1; x++) {
+            unsigned short v = fb[y * 320 + x];
+            int r = (v >> 11) & 31, g = (v >> 5) & 63, b = v & 31;
+            if (r >= 4 && r <= 8 && g >= 35 && g <= 43 && b >= 22 && b <= 27)
+                n++;
+        }
+    }
+    return n;
+}
+
+/* Recolors the bluish pixels of a zone. */
+static void NOINLINE recolor(unsigned short *fb, const Zone *z) {
+    int threshold = (z->modo == MODE_WHITE) ? 5 : 10;
+    for (int y = z->y0; y < z->y1; y++) {
+        for (int x = z->x0; x < z->x1; x++) {
+            unsigned short v = fb[y * 320 + x];
+            int r = R8(v), g = G8(v), b = B8(v);
+            if (!(b > r + threshold && b >= g - 10))
+                continue;
+            int gray;
+            if (z->modo == MODE_WHITE) {
+                gray = (b * 165) >> 7;         /* ~ b*255/198: keeps the edge smoothing */
+                if (gray > 255) gray = 255;
+            } else {
+                gray = (r * r) >> 8;           /* dark letter on white background */
+            }
+            fb[y * 320 + x] = pack565(gray >> 3, gray >> 2, gray >> 3);
+        }
+    }
+}
+
+/* ---------- Transparency: the background shows through the black panels and the bar ---------- */
+#define Y_BAR_MIN  46   /* below the titles, so the "Scratchpad"/"Documents" text is left alone */
+
+static const Zone panels[2] = {
+    {  10, 24, 157,  94, 0 },   /* left panel: Scratchpad, Calculate, Graph   */
+    { 171, 24, 318, 148, 0 },   /* right panel: Documents and its 5 options       */
+};
+
+/* The option letters start after the little box (badge) of each row */
+static const int text_x0[2] = { 32, 196 };
+
+/* blends a base (8 bits) with the letter color: a = letter coverage, 0..256 */
+static unsigned short compose(int br, int bg, int bb, int a) {
+    return pack565(((br * (256 - a) + TEXT_R * a) >> 8) >> 3,
+                   ((bg * (256 - a) + TEXT_G * a) >> 8) >> 2,
+                   ((bb * (256 - a) + TEXT_B * a) >> 8) >> 3);
+}
+
+static void NOINLINE transparency(unsigned short *fb) {
+    for (int k = 0; k < 2; k++) {
+        const Zone *z = &panels[k];
+        for (int y = z->y0; y < z->y1; y++) {
+            /* x range where this row has letters (empty by default) and row type */
+            int xt0 = z->x1, xt1 = z->x1;
+            int bar_row = 0;
+            if (TEXT_RECOLOR && y >= Y_BAR_MIN) {
+                int width = z->x1 - text_x0[k];
+                int equal = 0, blacks = 0, bar_like = 0;
+                for (int x = text_x0[k]; x < z->x1; x++) {
+                    unsigned short v = fb[y * 320 + x];
+                    if (v == 0) {
+                        blacks++;
+                    } else if (v == background_img.px[y * 320 + x]) {
+                        equal++;
+                    } else if (diff(R8(v), ACCENT_R) <= 25 && diff(G8(v), ACCENT_G) <= 25 && diff(B8(v), ACCENT_B) <= 25) {
+                        bar_like++;
+                    }
+                }
+                /* If almost the whole row is untouched background it is a gap between rows: no letters */
+                if (equal * 10 < width * 9) {
+                    xt0 = text_x0[k];
+                    xt1 = z->x1;
+                    /* trim the visible background at the end of the row (the panel may be narrower) */
+                    while (xt1 > xt0) {
+                        unsigned short v = fb[y * 320 + xt1 - 1];
+                        if (v != 0 && v == background_img.px[y * 320 + xt1 - 1]) xt1--;
+                        else break;
+                    }
+                    /* Bar row: almost no panel black and lots of bar color.
+                     * Works the same with colored bars and gray bars. */
+                    bar_row = (blacks * 8 < width) && (bar_like * 4 >= width);
+                }
+            }
+            for (int x = z->x0; x < z->x1; x++) {
+                unsigned short v = fb[y * 320 + x];
+                unsigned short w = background_img.px[y * 320 + x];
+                if (v == 0) {
+                    /* pure panel black -> background (dimmed only if you asked for darkness) */
+                    fb[y * 320 + x] = dim(w);
+                    continue;
+                }
+                int r = R8(v), g = G8(v), b = B8(v);
+                int wr = R8(w), wg = G8(w), wb = B8(w);
+
+                /* ---- option letters: redrawn with the chosen color ---- */
+                if (x >= xt0 && x < xt1) {
+                    if (!bar_row) {
+                        int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                        if (mx - mn <= 24) {
+                            /* white letter over the panel black: the gray level is how much the letter covers */
+                            int a = (((r + g + b) * 85) >> 8) * 265 >> 8;
+                            if (a > 256) a = 256;
+                            int br, bg, bb;
+                            dim8(w, &br, &bg, &bb);
+                            fb[y * 320 + x] = compose(br, bg, bb, a);
+                            continue;
+                        }
+                    } else if (ACC_OK && r + 30 >= ACCENT_R && g + 30 >= ACCENT_G && b + 30 >= ACCENT_B) {
+                        /* bar row, with or without a letter on top: the letter lightens the bar color */
+                        int pc = (ACC_CH == 0) ? r : (ACC_CH == 1 ? g : b);
+                        int d = pc - ACC_VAL;
+                        if (d < 0) d = 0;
+                        int a = (d * ACC_INV) >> 8;
+                        if (a > 256) a = 256;
+                        if (a < 24) a = 0;            /* no letter: bar only */
+                        int cr = a ? ACCENT_R : r, cg = a ? ACCENT_G : g, cb = a ? ACCENT_B : b;
+                        int tr = (cr * BAR_KK + wr * (256 - BAR_KK)) >> 8;
+                        int tg = (cg * BAR_KK + wg * (256 - BAR_KK)) >> 8;
+                        int tb = (cb * BAR_KK + wb * (256 - BAR_KK)) >> 8;
+                        fb[y * 320 + x] = compose(tr, tg, tb, a);
+                        continue;
+                    }
+                }
+
+                /* ---- selection bar (outside the letters): blended with the background ---- */
+                if (BAR_TRANSLUCENT && y >= Y_BAR_MIN &&
+                    diff(r, ACCENT_R) <= 30 && diff(g, ACCENT_G) <= 30 && diff(b, ACCENT_B) <= 30) {
+                    fb[y * 320 + x] = pack565(((r * BAR_K + wr * (256 - BAR_K)) >> 8) >> 3,
+                                              ((g * BAR_K + wg * (256 - BAR_K)) >> 8) >> 2,
+                                              ((b * BAR_K + wb * (256 - BAR_K)) >> 8) >> 3);
+                }
+            }
+        }
+    }
+}
+
+/* Black boxes of the bottom text ("Add Calculator to:" / "New Document"):
+ * strip y=213..236, variable width depending on the text. */
+static void NOINLINE tooltip_transparent(unsigned short *fb) {
+    for (int y = 213; y < 236; y++) {
+        for (int x = 0; x < 320; x++) {
+            if (fb[y * 320 + x] == 0)
+                fb[y * 320 + x] = dim(background_img.px[y * 320 + x]);
+        }
+    }
+}
+
+/* Silently looks for the buffer where the OS draws the menu: the one that contains the
+ * exact blue of the Scratchpad icon at its position. Searches two pointer levels. */
+static unsigned NOINLINE find_buffer(unsigned gc) {
+    unsigned *gcw = (unsigned*)gc;
+    int best_n = 0;
+    unsigned best_p = 0;
+    for (int i = 0; i < 48; i++) {
+        unsigned p = gcw[i];
+        if (!ptr_ram_valid(p)) continue;
+        int n = count_exact((unsigned short*)p, &zones[0]);
+        if (n > best_n) { best_n = n; best_p = p; }
+        unsigned *obj = (unsigned*)p;
+        for (int j = 0; j < 64; j++) {
+            unsigned q = obj[j];
+            if (!ptr_ram_valid(q)) continue;
+            int m = count_exact((unsigned short*)q, &zones[0]);
+            if (m > best_n) { best_n = m; best_p = q; }
+        }
+    }
+    return (best_n >= 15) ? best_p : 0;
+}
+
+static unsigned best_fb = 0;   /* menu buffer, 0 = not found yet */
+static int attempts = 0;       /* searches done (capped so the menu is not slowed down) */
+static int failures = 0;         /* consecutive repaints where the buffer no longer had the icon */
+static int pending = 0;      /* 1 = the whole menu is being painted and still needs touching up */
+static int window = 0;        /* color calls during which the bottom text is watched */
+#define TOOLTIP_WINDOW 60
+#define MAX_ATTEMPTS 8
+
+/* Touches up the already painted menu: white icons, black letters and transparency */
+static void NOINLINE process_menu(unsigned gc) {
+    if (best_fb == 0 && attempts < MAX_ATTEMPTS && ptr_ram_valid(gc)) {
+        attempts++;
+        best_fb = find_buffer(gc);
+    }
+    if (best_fb) {
+        unsigned short *fb = (unsigned short*)best_fb;
+        /* Only write if the buffer still holds the painted menu */
+        if (count_exact(fb, &zones[0]) >= 10) {
+            failures = 0;
+            for (int i = 0; i < N_ZONES; i++)
+                recolor(fb, &zones[i]);
+            transparency(fb);
+            tooltip_transparent(fb);
+        } else if (++failures >= 3) {
+            best_fb = 0;          /* the buffer moved: search again */
+            failures = 0;
+            attempts = 0;
+        }
+    }
+}
+
+/* ---------- gui_gc_drawIcon(gc, res, icon, x, y): background + menu touch-up ---------- */
+HOOK_DEFINE(background_hook) {
+    unsigned *r = HOOK_SAVED_REGS(background_hook);
+
+    /* icon ic_background (0x172 on 4.4, 369 on 4.2) = main-menu background: replaced by the image */
+    if (r[2] == ic_background) {
+        Gc gc = (Gc)r[0];
+        gui_gc_drawImage(gc, (char*)&background_img, 0, 0);
+    }
+
+    if (PIXEL_MODE) {
+        if (r[2] == ic_title) {
+            /* icon next to "Scratchpad": a full menu repaint starts */
+            pending = 1;
+            window = TOOLTIP_WINDOW;
+        } else if (r[2] >= ic_app0 && r[2] <= ic_app1) {
+            /* application icons (the bottom row). The whole range is accepted because the icon
+             * number changes when selected. The first one means the menu is already painted. */
+            if (pending) {
+                pending = 0;
+                process_menu(r[0]);
+            }
+            /* the bottom text is drawn after the icons: watch it for a while */
+            window = TOOLTIP_WINDOW;
+        }
+    }
+    HOOK_RESTORE_RETURN(background_hook);
+}
+
+/* ---------- gui_gc_setColor(gc, 0xRRGGBB) ---------- */
+HOOK_DEFINE(color_hook) {
+    unsigned *r = HOOK_SAVED_REGS(color_hook);
+    r[1] = to_color(r[1], TITLE_R, TITLE_G, TITLE_B);
+    if (PIXEL_MODE && window > 0 && best_fb) {
+        window--;
+        tooltip_transparent((unsigned short*)best_fb);
+    }
+    HOOK_RESTORE_RETURN(color_hook);
+}
+
+/* ---------- gui_gc_setColorRGB(gc, r, g, b) ---------- */
+HOOK_DEFINE(colorrgb_hook) {
+    unsigned *regs = HOOK_SAVED_REGS(colorrgb_hook);
+    int r = (int)regs[1];
+    int g = (int)regs[2];
+    int b = (int)regs[3];
+    if (is_blue(r, g, b)) {
+        blue_to(&r, &g, &b, TITLE_R, TITLE_G, TITLE_B);
+        regs[1] = (unsigned)r;
+        regs[2] = (unsigned)g;
+        regs[3] = (unsigned)b;
+    }
+    if (PIXEL_MODE && window > 0 && best_fb) {
+        window--;
+        tooltip_transparent((unsigned short*)best_fb);
+    }
+    HOOK_RESTORE_RETURN(colorrgb_hook);
+}
+
+/* ---------- gui_gc_fillGradient(gc, x, y, w, h, start, end, vertical) ----------
+ * arguments 5 to 8 are on the stack: [14]=h [15]=start [16]=end [17]=vertical */
+HOOK_DEFINE(grad_hook) {
+    unsigned *r = HOOK_SAVED_REGS(grad_hook);
+    r[15] = to_color(r[15], ACCENT_R, ACCENT_G, ACCENT_B);
+    r[16] = to_color(r[16], ACCENT_R, ACCENT_G, ACCENT_B);
+    HOOK_RESTORE_RETURN(grad_hook);
+}
+
+/* ===== TAG: lets another background made with this tool REPLACE this one without rebooting =====
+ * Each background stores here the original OS instructions it replaced (and where). When a new background is opened it
+ * finds the previous tag, gives the OS its instructions back and installs itself. */
+#define TAG_M0 0x4E44464Fu    /* fixed 16-byte signature: "NDFO" "NDO1" "FICH" "A001" */
+#define TAG_M1 0x4E444F31u
+#define TAG_M2 0x46494348u
+#define TAG_M3 0x41303031u
+#define TAG_VERSION 1u
+#define SEARCH_WINDOW 0x100000u   /* the tag is searched up to 1 MB on each side of the previous hook */
+
+typedef struct {
+    unsigned magic[4];
+    unsigned version;
+    unsigned dir[4];       /* OS addresses that get hooked */
+    unsigned fn[4];        /* hook functions of this program */
+    unsigned orig[4][2];   /* original OS instructions at those addresses */
+    unsigned sum;         /* check that the tag is not damaged */
+} Tag;
+
+static volatile Tag tag_data __attribute__((used)) = { { TAG_M0, TAG_M1, TAG_M2, TAG_M3 }, 0,
+                                                       { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }, 0 };
+
+static unsigned NOINLINE tag_checksum(const volatile Tag *f) {
+    unsigned s = 0x5A5A1234u;
+    const volatile unsigned *p = (const volatile unsigned*)f;
+    for (unsigned i = 0; i < sizeof(Tag) / 4 - 1; i++)
+        s = ((s << 1) | (s >> 31)) ^ p[i];
+    return s;
+}
+
+/* The tag belongs to a background that is still installed right now, as it stands in the OS */
+static int NOINLINE tag_valid(const volatile Tag *f, const unsigned *dir) {
+    if (f->version != TAG_VERSION) return 0;
+    if (f->sum != tag_checksum(f)) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (f->dir[i] != dir[i]) return 0;
+        if (*(volatile unsigned*)dir[i] != 0xE51FF004u) return 0;
+        if (*(volatile unsigned*)(dir[i] + 4) != f->fn[i]) return 0;
+    }
+    return 1;
+}
+
+static const volatile Tag * NOINLINE find_tag(unsigned fn, const unsigned *dir) {
+    unsigned start = (fn - RAM_MIN > SEARCH_WINDOW) ? fn - SEARCH_WINDOW : RAM_MIN;
+    unsigned stop = (RAM_MAX - fn > SEARCH_WINDOW) ? fn + SEARCH_WINDOW : RAM_MAX;
+    start &= ~3u;
+    for (unsigned p = start; p + sizeof(Tag) <= stop; p += 4) {
+        const volatile unsigned *w = (const volatile unsigned*)p;
+        if (w[0] == TAG_M0 && w[1] == TAG_M1 && w[2] == TAG_M2 && w[3] == TAG_M3) {
+            const volatile Tag *f = (const volatile Tag*)p;
+            if (tag_valid(f, dir)) return f;
+        }
+    }
+    return 0;
+}
+
+/* Removes the previous background hooks. Returns 1 on success; 0 otherwise (touches nothing in that case). */
+static int NOINLINE uninstall_previous(const unsigned *dir) {
+    unsigned fn = *(volatile unsigned*)(dir[0] + 4);      /* hook function of the previous program */
+    if (!ptr_ram_valid(fn)) return 0;
+    const volatile Tag *f = find_tag(fn, dir);
+    if (!f) return 0;
+    for (int i = 0; i < 4; i++) {
+        *(volatile unsigned*)dir[i]       = f->orig[i][0];
+        *(volatile unsigned*)(dir[i] + 4) = f->orig[i][1];
+    }
+    clear_cache();
+    ((volatile Tag*)f)->magic[0] = 0;                   /* the previous program becomes inactive */
+    return 1;
+}
+
+static void NOINLINE register_tag(const unsigned *dir) {
+    extern unsigned __background_hook_end_instrs[4], __color_hook_end_instrs[4],
+                    __colorrgb_hook_end_instrs[4], __grad_hook_end_instrs[4];
+    tag_data.magic[0] = TAG_M0;
+    tag_data.version = TAG_VERSION;
+    for (int i = 0; i < 4; i++) tag_data.dir[i] = dir[i];
+    tag_data.fn[0] = (unsigned)background_hook;     tag_data.fn[1] = (unsigned)color_hook;
+    tag_data.fn[2] = (unsigned)colorrgb_hook;  tag_data.fn[3] = (unsigned)grad_hook;
+    tag_data.orig[0][0] = __background_hook_end_instrs[0];     tag_data.orig[0][1] = __background_hook_end_instrs[1];
+    tag_data.orig[1][0] = __color_hook_end_instrs[0];     tag_data.orig[1][1] = __color_hook_end_instrs[1];
+    tag_data.orig[2][0] = __colorrgb_hook_end_instrs[0];  tag_data.orig[2][1] = __colorrgb_hook_end_instrs[1];
+    tag_data.orig[3][0] = __grad_hook_end_instrs[0];      tag_data.orig[3][1] = __grad_hook_end_instrs[1];
+    tag_data.sum = tag_checksum(&tag_data);
+}
+
+/* 1 if the ARM instruction depends on the PC (branch, literal ldr, operation with pc as base).
+ * A hook copies 2 OS instructions elsewhere: if one of them is PC-relative it would break. */
+static int NOINLINE instr_pc_relative(unsigned w) {
+    if ((w >> 28) == 0xF) return 1;                                   /* condition NV: left alone */
+    if (((w >> 25) & 7) == 5) return 1;                               /* b / bl */
+    if (((w >> 26) & 3) == 1 && ((w >> 16) & 15) == 15) return 1;     /* ldr/str with pc base */
+    if (((w >> 26) & 3) == 0 && ((w >> 16) & 15) == 15 && (w & 0x0FFFFFF0) != 0x012FFF10) return 1; /* adr, add pc... (not bx) */
+    return 0;
+}
+
+int main(void) {
+    /* table for the dimming (filled once, before installing the hooks) */
+    inv_lum[0] = 256;
+    for (int l = 1; l < 256; l++) {
+        int v = (PANEL_LUM_MAX * 256) / l;
+        inv_lum[l] = (unsigned short)(v > 256 ? 256 : v);
+    }
+
+    unsigned dir[4];
+    dir[0] = nl_osvalue(dir_hook, N_OS);
+    dir[1] = nl_osvalue(dir_setColor, N_OS);
+    dir[2] = nl_osvalue(dir_setColorRGB, N_OS);
+    dir[3] = nl_osvalue(dir_gradient, N_OS);
+    ic_background  = nl_osvalue(tab_background, N_OS);
+    ic_title = nl_osvalue(tab_title, N_OS);
+    ic_app0   = nl_osvalue(tab_app0, N_OS);
+    ic_app1   = nl_osvalue(tab_app1, N_OS);
+
+    /* unsupported OS */
+    if (dir[0] == 0 || dir[1] == 0 || dir[2] == 0 || dir[3] == 0)
+        return 0;
+
+    /* Hooks are already installed at one of those addresses: try to replace the previous background */
+    if (*(volatile unsigned*)dir[0] == 0xE51FF004u || *(volatile unsigned*)dir[1] == 0xE51FF004u ||
+        *(volatile unsigned*)dir[2] == 0xE51FF004u || *(volatile unsigned*)dir[3] == 0xE51FF004u) {
+        if (!uninstall_previous(dir)) {
+            /* it is a background without a tag (old version) or another program: touch nothing */
+#if USE_MSGBOX
+            show_msgbox("FondOSC", "@@MSG_CANNOT_REPLACE@@");
+#endif
+            return 0;
+        }
+    }
+
+    /* Before hooking: the 2 instructions about to be replaced must not be PC-relative */
+    for (int i = 0; i < 4; i++) {
+        if (instr_pc_relative(*(volatile unsigned*)dir[i]) || instr_pc_relative(*(volatile unsigned*)(dir[i] + 4))) {
+#if USE_MSGBOX
+            show_msgbox("FondOSC", "@@MSG_INCOMPATIBLE@@");
+#endif
+            return 0;
+        }
+    }
+
+    /* Notice on install (shown before hooking, so the dialog is drawn by the untouched OS) */
+#if USE_MSGBOX
+    show_msgbox("FondOSC", "@@MSG_THANKS@@");
+#endif
+
+    HOOK_INSTALL(dir[0], background_hook);
+    HOOK_INSTALL(dir[1], color_hook);
+    HOOK_INSTALL(dir[2], colorrgb_hook);
+    HOOK_INSTALL(dir[3], grad_hook);
+    register_tag(dir);
+
+    nl_set_resident();
+    _exit(0);
+}

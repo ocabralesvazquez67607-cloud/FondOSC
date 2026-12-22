@@ -1,0 +1,21 @@
+# FondOSC - Author: Óscar Cabrales
+# SPDX-License-Identifier: MIT
+# Template: fondosc.py / fondosc_es.py replace @@NAME@@ and write the result as Makefile.
+.RECIPEPREFIX = >
+NAME = @@NAME@@
+
+all: $(NAME).tns
+
+$(NAME).o: main.c background.h
+> nspire-gcc -Wall -W -marm -Os -c main.c -o $(NAME).o
+
+$(NAME).elf: $(NAME).o
+> nspire-ld $(NAME).o -o $(NAME).elf -Wl,--nspireio
+
+$(NAME).tns: $(NAME).elf
+> genzehn --input $(NAME).elf --output $(NAME).tns.zehn --name "$(NAME)" --240x320-support true
+> make-prg $(NAME).tns.zehn $(NAME).tns
+> rm $(NAME).tns.zehn
+
+clean:
+> rm -f $(NAME).o $(NAME).elf $(NAME).tns $(NAME).tns.zehn
