@@ -1,4 +1,3 @@
-<img width="766" height="580" alt="image" src="https://github.com/user-attachments/assets/97b702c9-e889-48bf-8b6e-e483c8aaa5f7" />
 
 # FondOSC
 
